@@ -1,0 +1,10 @@
+# 构建上下文是仓库根目录：默认全部排除，只放行镜像真正需要的文件，
+# 避免把 data/ 里的用户数据、.env 等带进镜像。
+*
+!app/
+!migrations/
+!alembic.ini
+!requirements.txt
+!docker/
+**/__pycache__/
+**/*.py[cod]

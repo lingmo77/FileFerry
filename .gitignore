@@ -1,0 +1,25 @@
+# 运行时数据：SQLite 数据库与用户上传的文件，绝对不能进仓库
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# 环境配置
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

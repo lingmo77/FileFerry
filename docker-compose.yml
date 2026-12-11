@@ -1,0 +1,137 @@
+# FileFerry 完整版：网盘 + 内置 PostgreSQL + Aria2 离线下载。
+#
+# 发布包里的同名文件由 package.py 生成：去掉这段说明和 build 段，直接使用 docker load 导入的镜像。
+# 在源码仓库中也可以直接构建并启动：cp docker/env.example .env && docker compose up -d --build
+name: fileferry
+
+# 配置写在本文件旁边的 .env（安装包自带）。内置 PostgreSQL 的密码首次启动时自动生成并写进 .env，
+# 所以 .env 要和 data/ 一起备份。
+# 数据全部保存在本目录的 data/ 下，备份和迁移时整个目录一起带走：
+#   data/app       网盘数据：上传的文件、签名密钥（使用 SQLite 时还有 app.db）
+#   data/postgres  内置 PostgreSQL 的数据库文件
+#   data/offline   离线下载的临时文件
+#   data/aria2     离线下载引擎的状态
+# 默认管理员 admin/admin，首次登录强制修改密码。
+#
+# 数据库由 .env 的 DB_BUILTIN 决定：true（默认）使用内置 PostgreSQL；false 使用 DB_HOST 等几项
+# 指向的外置 PostgreSQL（DB_HOST 为空则使用 SQLite）。
+# 改为 false 时，请删除下面标有「内置 PostgreSQL」的两处：app 的 depends_on 和整个 db 服务。
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/app/Dockerfile
+    image: fileferry:0.1.0
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_BUILTIN: ${DB_BUILTIN:-true}
+      FF_DATA_DIR: /app/data
+      FF_PORT: 8000
+      FF_HOST: 0.0.0.0
+      FF_WORKERS: ${FF_WORKERS:-4}
+      FF_INITIAL_OFFLINE_ENABLED: ${FF_INITIAL_OFFLINE_ENABLED:-true}
+      FF_OFFLINE_DIR: /app/offline
+      FF_ARIA2_RPC_URL: http://aria2:6800/jsonrpc
+      FF_ARIA2_RPC_SECRET_FILE: /app/offline/control/rpc-secret
+    ports:
+      - "${FF_PORT:-8000}:8000"
+    volumes:
+      - ./data/app:/app/data
+      - ./data/offline:/app/offline
+      # 读取 db 服务首次启动时写进 .env 的数据库密码（只读）
+      - ./.env:/run/ff-env/.env:ro
+    # 内置 PostgreSQL：等数据库就绪再启动网盘
+    depends_on:
+      db:
+        condition: service_healthy
+    # 给正在传输的上传/下载留出收尾时间，避免重启时把大文件传输掐断
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status==200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 内置 PostgreSQL：DB_BUILTIN 改为 false 时删除整个 db 服务。
+  # 直接使用官方镜像 postgres:18.7-trixie；挂进去的启动脚本在首次启动时生成随机密码、写进 .env，
+  # 再交给官方的 docker-entrypoint.sh 初始化数据库。
+  # 不映射端口，只有网盘容器能访问；账号和库名都是 fileferry，密码是 .env 里的 DB_PASSWORD。
+  db:
+    image: postgres:18.7-trixie
+    restart: unless-stopped
+    entrypoint: ["sh", "/usr/local/bin/ff-postgres-entrypoint.sh"]
+    command: ["postgres"]
+    environment:
+      POSTGRES_USER: fileferry
+      POSTGRES_DB: fileferry
+      FF_ENV_FILE: /run/ff-env/.env
+    volumes:
+      - ./data/postgres:/var/lib/postgresql
+      # 首次启动把生成的密码写进 .env
+      - ./.env:/run/ff-env/.env
+      - ./docker/postgres/entrypoint.sh:/usr/local/bin/ff-postgres-entrypoint.sh:ro
+    # 走 TCP 检查：初始化阶段的临时实例只监听 unix socket，TCP 可连才说明正式实例已就绪
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "fileferry", "-d", "fileferry"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+    shm_size: 256mb
+    # 留足时间让 PostgreSQL 正常关闭，避免下次启动做崩溃恢复
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  aria2:
+    build:
+      context: .
+      dockerfile: docker/aria2/Dockerfile
+      args:
+        ARIA2_VERSION: ${FF_ARIA2_PACKAGE_VERSION:-1.37.0+debian-3}
+    image: fileferry-aria2:0.1.0
+    restart: unless-stopped
+    environment:
+      FF_ARIA2_BT_PORT: ${FF_ARIA2_BT_PORT:-16881}
+      # 可选：额外禁止访问的 IP/CIDR；本站地址的保护来自后台“站点地址”
+      FF_ARIA2_BLOCKED_NETWORKS: ${FF_ARIA2_BLOCKED_NETWORKS:-}
+    ports:
+      - "${FF_ARIA2_BT_PORT:-16881}:${FF_ARIA2_BT_PORT:-16881}/tcp"
+      - "${FF_ARIA2_BT_PORT:-16881}:${FF_ARIA2_BT_PORT:-16881}/udp"
+    volumes:
+      - ./data/offline:/downloads
+      - ./data/aria2:/state
+    cap_drop:
+      - ALL
+    # Aria2/watchdog drop all caps. The isolated network guard keeps NET_ADMIN only.
+    cap_add:
+      - NET_ADMIN
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
